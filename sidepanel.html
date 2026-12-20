@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>老虎图片下载</title>
+    <link rel="stylesheet" href="sidepanel.css">
+  </head>
+  <body>
+    <header>
+      <h1>老虎图片下载</h1>
+      <p id="page-title">尚未扫描</p>
+      <div class="toolbar">
+        <button id="rescan" type="button">重新扫描</button>
+        <button id="select-all" type="button">全选</button>
+        <button id="select-none" type="button">取消全选</button>
+        <button id="download-selected" type="button">下载所选</button>
+        <label class="width-filter">最小宽度
+          <input id="min-width" type="number" min="0" step="1" value="200" inputmode="numeric">
+          像素
+        </label>
+      </div>
+      <p id="status" role="status">读取中</p>
+    </header>
+    <main id="grid"></main>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
