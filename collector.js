@@ -97,7 +97,7 @@ export async function collectLoadedImages() {
   let visited = 0;
   const maxNodes = 50000;
 
-  function remember(url, width, height, fromImg) {
+  function remember(url, width, height, fromImg, img) {
     const previous = seen.get(url);
     if (!previous) {
       const item = {
@@ -105,11 +105,13 @@ export async function collectLoadedImages() {
         width: fromImg ? width : null,
         height: fromImg ? height : null,
         fromImg: Boolean(fromImg),
+        img: fromImg ? img : null,
       };
       seen.set(url, item);
       ordered.push(item);
       return;
     }
+    if (fromImg && img && !previous.img) previous.img = img;
     if (fromImg && (previous.width == null || previous.height == null) && width != null && height != null) {
       previous.width = width;
       previous.height = height;
@@ -132,7 +134,7 @@ export async function collectLoadedImages() {
     if (!url) return;
     const width = img.naturalWidth > 0 && img.naturalHeight > 0 ? img.naturalWidth : null;
     const height = img.naturalWidth > 0 && img.naturalHeight > 0 ? img.naturalHeight : null;
-    remember(url, width, height, true);
+    remember(url, width, height, true, img);
   }
 
   function walkElement(el, base, depth) {
@@ -193,7 +195,29 @@ export async function collectLoadedImages() {
     if (doc.documentElement) walkElement(doc.documentElement, base, depth);
   }
 
+  function exportCanvas(img) {
+    const width = img.naturalWidth;
+    const height = img.naturalHeight;
+    if (!width || !height) throw new Error("读取失败");
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    context.drawImage(img, 0, 0);
+    return decodeDataUrl(canvas.toDataURL("image/png"));
+  }
+
+  function keptApi(view) {
+    try {
+      return view && view.__tigerKeptImages;
+    } catch {
+      return null;
+    }
+  }
+
   walkDocument(document, 0);
+  const kept = keptApi(window);
+  if (kept && kept.settle) await kept.settle();
 
   const images = [];
   for (const item of ordered) {
@@ -209,7 +233,23 @@ export async function collectLoadedImages() {
     };
     if (local) {
       try {
-        const read = item.url.startsWith("data:") ? decodeDataUrl(item.url) : await readBlobUrl(item.url);
+        let read = null;
+        if (item.url.startsWith("data:")) {
+          read = decodeDataUrl(item.url);
+        } else if (kept && kept.takeBlob) {
+          read = await kept.takeBlob(item.url);
+        }
+        if (!read) {
+          try {
+            read = await readBlobUrl(item.url);
+          } catch (error) {
+            if (item.img && item.img.complete && item.img.naturalWidth > 0 && item.img.naturalHeight > 0) {
+              read = exportCanvas(item.img);
+            } else {
+              throw error;
+            }
+          }
+        }
         output.mime = read.mime || "";
         output.base64 = read.base64 || "";
         if (!output.base64) output.readError = "读取失败";
@@ -218,6 +258,25 @@ export async function collectLoadedImages() {
       }
     }
     images.push(output);
+  }
+
+  if (kept && kept.listLoose) {
+    const known = images.map((entry) => entry.url);
+    const extra = await kept.listLoose(known);
+    for (const entry of extra || []) {
+      if (!entry || !entry.base64 || !entry.url) continue;
+      if (images.some((image) => image.url === entry.url)) continue;
+      const local = entry.local || entry.url.startsWith("blob:") || entry.url.startsWith("data:");
+      images.push({
+        url: entry.url,
+        width: null,
+        height: null,
+        local,
+        mime: entry.mime || "",
+        base64: entry.base64,
+        readError: null,
+      });
+    }
   }
   return { images };
 }

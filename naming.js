@@ -45,9 +45,10 @@ export function fileNameFromHttpUrl(url, mime) {
   base = sanitizeStem(base, "image");
   const parts = splitExtension(base);
   let filename = base;
-  if (!parts.ext) {
-    const ext = extFromMime(mime);
-    if (ext) filename = `${parts.stem || "image"}.${ext}`;
+  const mimeExt = extFromMime(mime);
+  const currentExt = parts.ext.toLowerCase();
+  if (mimeExt && (!currentExt || currentExt === "bin")) {
+    filename = `${parts.stem || "image"}.${mimeExt}`;
   }
   if (filename.length > 180) {
     const cut = splitExtension(filename);

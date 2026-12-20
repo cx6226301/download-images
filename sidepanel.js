@@ -23,8 +23,25 @@ let nextId = 1;
 let scanning = false;
 let ownedTabId = null;
 let flashTimer = 0;
+let viewerItemId = null;
+let viewerTabId = null;
+let viewerToken = "";
 const retainedBlobs = new Set();
 const sessionUsed = new Set();
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (!message || message.token !== viewerToken) return;
+  if (message.type === "viewer-download") {
+    const item = state.items.find((entry) => entry.id === viewerItemId);
+    if (item) startDownloads([item]);
+    return;
+  }
+  if (message.type === "viewer-closed") {
+    viewerItemId = null;
+    viewerTabId = null;
+    viewerToken = "";
+  }
+});
 
 window.addEventListener("pagehide", () => {
   if (ownedTabId == null) return;
@@ -62,6 +79,12 @@ minWidthInput.addEventListener("input", () => {
 });
 
 gridEl.addEventListener("click", (event) => {
+  const zoom = event.target.closest("[data-action='zoom']");
+  if (zoom) {
+    const item = state.items.find((entry) => String(entry.id) === zoom.dataset.id);
+    if (item) openViewer(item);
+    return;
+  }
   const button = event.target.closest("[data-action='one']");
   if (!button) return;
   const item = state.items.find((entry) => String(entry.id) === button.dataset.id);
@@ -135,6 +158,7 @@ async function scan() {
   state.phase = "loading";
   state.error = "";
   state.scanned = false;
+  closeViewer();
   releasePreviews(state.items);
   state.items = [];
   render();
@@ -187,7 +211,7 @@ async function scan() {
       }
     }
     await measureMissingSizes(items);
-    state.items = items;
+    state.items = await dedupeByBytes(items);
     state.scanned = true;
   } catch (error) {
     state.error = error && error.message ? error.message : "读取失败";
@@ -221,25 +245,114 @@ function makeItem(entry) {
     downloading: false,
   };
   nextId += 1;
-  if (entry.local) {
-    if (entry.readError) {
-      item.result = entry.readError;
-    } else if (entry.base64) {
-      try {
-        item.bytes = decodeBase64(entry.base64);
-        if (!item.bytes.length) item.result = "读取失败";
-      } catch {
-        item.result = "读取失败";
-      }
-    } else {
+  if (entry.base64) {
+    try {
+      item.bytes = decodeBase64(entry.base64);
+      if (!item.bytes || !item.bytes.length) item.result = "读取失败";
+    } catch {
       item.result = "读取失败";
     }
+  }
+  if (entry.local && !(item.bytes && item.bytes.length)) {
+    item.result = entry.readError || item.result || "读取失败";
   }
   return item;
 }
 
 function numberOrNull(value) {
   return typeof value === "number" && value > 0 ? value : null;
+}
+
+function canPreviewAndDownload(item) {
+  if (!item.bytes || !item.bytes.length) return false;
+  const result = item.result || "";
+  if (result === "读取失败" || result === "缓存里没有" || result.startsWith("失败")) return false;
+  if (item.label === "读取失败") return false;
+  return true;
+}
+
+function originalFilenameScore(item) {
+  const url = item.url || "";
+  if (!isHttpUrl(url)) return 0;
+  let segment = "";
+  try {
+    segment = decodeURIComponent(new URL(url).pathname.split("/").filter(Boolean).pop() || "");
+  } catch {
+    return 0;
+  }
+  if (/\.(jpe?g|png|gif|webp|bmp|avif)$/i.test(segment)) return 50;
+  if (/\.[A-Za-z0-9]{1,8}$/.test(segment)) return 20;
+  return 5;
+}
+
+function dedupeScore(item) {
+  let score = originalFilenameScore(item);
+  if (canPreviewAndDownload(item)) score += 1000;
+  return score;
+}
+
+function describeDedupe(item) {
+  return {
+    label: item.label || "",
+    url: item.url || "",
+    result: item.result || "",
+  };
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const view = new Uint8Array(digest);
+  let hex = "";
+  for (let index = 0; index < view.length; index += 1) {
+    hex += view[index].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+async function dedupeByBytes(items) {
+  const groups = new Map();
+  const order = [];
+  for (const item of items) {
+    if (!item.bytes || !item.bytes.length) {
+      order.push({ item });
+      continue;
+    }
+    const digest = await sha256Hex(item.bytes);
+    let group = groups.get(digest);
+    if (!group) {
+      group = [];
+      groups.set(digest, group);
+      order.push({ digest });
+    }
+    group.push(item);
+  }
+  const kept = [];
+  const merged = [];
+  for (const entry of order) {
+    if (entry.item) {
+      kept.push(entry.item);
+      continue;
+    }
+    const group = groups.get(entry.digest);
+    groups.delete(entry.digest);
+    let winner = group[0];
+    let winnerScore = dedupeScore(winner);
+    for (let index = 1; index < group.length; index += 1) {
+      const score = dedupeScore(group[index]);
+      if (score > winnerScore) {
+        winner = group[index];
+        winnerScore = score;
+      }
+    }
+    kept.push(winner);
+    if (group.length > 1) {
+      merged.push({
+        kept: describeDedupe(winner),
+        dropped: group.filter((item) => item !== winner).map(describeDedupe),
+      });
+    }
+  }
+  return kept;
 }
 
 function isHttpUrl(url) {
@@ -285,6 +398,12 @@ function mergeCachedImages(items, resources) {
 async function measureMissingSizes(items) {
   for (const item of items) {
     if (item.width != null || !item.bytes || !item.bytes.length) continue;
+    const header = sizeFromHeader(item.bytes);
+    if (header) {
+      item.width = header.width;
+      item.height = header.height;
+      continue;
+    }
     let bitmap = null;
     try {
       const type = item.mime && item.mime.startsWith("image/") ? item.mime : "application/octet-stream";
@@ -297,6 +416,46 @@ async function measureMissingSizes(items) {
       if (bitmap) bitmap.close();
     }
   }
+}
+
+function sizeFromHeader(bytes) {
+  if (!bytes || bytes.length < 24) return null;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return { width: view.getUint32(16), height: view.getUint32(20) };
+  }
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return { width: bytes[6] | (bytes[7] << 8), height: bytes[8] | (bytes[9] << 8) };
+  }
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = view.getInt32(18, true);
+    const height = Math.abs(view.getInt32(22, true));
+    if (width > 0 && height > 0) return { width, height };
+  }
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 8 < bytes.length) {
+    if (bytes[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    const marker = bytes[offset + 1];
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      const height = (bytes[offset + 5] << 8) | bytes[offset + 6];
+      const width = (bytes[offset + 7] << 8) | bytes[offset + 8];
+      if (width > 0 && height > 0) return { width, height };
+    }
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0x00 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2;
+      continue;
+    }
+    const size = (bytes[offset + 2] << 8) | bytes[offset + 3];
+    if (size < 2) break;
+    offset += 2 + size;
+  }
+  return null;
 }
 
 async function readHttpCache(tabId, items, onProgress) {
@@ -323,7 +482,7 @@ async function readHttpCache(tabId, items, onProgress) {
     const tree = await chrome.debugger.sendCommand(debuggee, "Page.getResourceTree");
     const resources = flattenResources(tree && tree.frameTree);
     mergeCachedImages(items, resources);
-    const httpItems = items.filter((item) => !item.local && isHttpUrl(item.url));
+    const httpItems = items.filter((item) => !item.local && isHttpUrl(item.url) && !(item.bytes && item.bytes.length));
     for (let index = 0; index < httpItems.length; index += 1) {
       onProgress(index + 1, httpItems.length);
       const item = httpItems[index];
@@ -561,9 +720,9 @@ function renderCard(item) {
   const thumb = document.createElement("button");
   thumb.type = "button";
   thumb.className = "thumb";
-  thumb.dataset.action = "one";
+  thumb.dataset.action = "zoom";
   thumb.dataset.id = String(item.id);
-  thumb.title = "下载这一张";
+  thumb.title = "放大";
   ensurePreview(item);
   if (item.previewUrl && item.previewUrl.startsWith("blob:")) {
     const image = document.createElement("img");
@@ -577,6 +736,13 @@ function renderCard(item) {
     placeholder.textContent = item.result === "缓存里没有" ? "缓存里没有" : "无预览";
     thumb.append(placeholder);
   }
+
+  const downloadOne = document.createElement("button");
+  downloadOne.type = "button";
+  downloadOne.className = "one";
+  downloadOne.dataset.action = "one";
+  downloadOne.dataset.id = String(item.id);
+  downloadOne.textContent = "下载";
 
   const name = document.createElement("p");
   name.className = "name";
@@ -592,8 +758,57 @@ function renderCard(item) {
   result.dataset.result = String(item.id);
   result.textContent = item.result || "";
 
-  card.append(checkLabel, thumb, name, meta, result);
+  card.append(checkLabel, thumb, downloadOne, name, meta, result);
   return card;
+}
+
+function openViewer(item) {
+  showOnPage(item).catch((error) => {
+    flash(error && error.message ? error.message : "无法打开放大");
+  });
+}
+
+async function showOnPage(item) {
+  const tab = await currentTab();
+  if (!tab || tab.id == null) throw new Error("找不到当前标签页");
+  if (!pageAllowsScan(tab.url || "")) throw new Error("此页面不支持放大查看");
+  viewerItemId = item.id;
+  viewerTabId = tab.id;
+  viewerToken = crypto.randomUUID();
+  await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    files: ["viewer-overlay.js"],
+    world: "ISOLATED",
+  });
+  await chrome.tabs.sendMessage(tab.id, {
+    type: "viewer-show",
+    token: viewerToken,
+    label: item.label || "图片",
+    mime: item.mime || "application/octet-stream",
+    width: item.width,
+    height: item.height,
+    bytes: item.bytes && item.bytes.length ? Array.from(item.bytes) : null,
+  });
+}
+
+function closeViewer() {
+  const tabId = viewerTabId;
+  const token = viewerToken;
+  viewerItemId = null;
+  viewerTabId = null;
+  viewerToken = "";
+  if (tabId == null || !token) return;
+  chrome.tabs.sendMessage(tabId, { type: "viewer-hide", token }).catch(() => {});
+}
+
+function paintViewerResult(item) {
+  if (viewerTabId == null || !viewerToken || item.id !== viewerItemId) return;
+  chrome.tabs.sendMessage(viewerTabId, {
+    type: "viewer-result",
+    token: viewerToken,
+    text: item.result || "",
+    label: item.label || "图片",
+  }).catch(() => {});
 }
 
 function resultClass(text) {
@@ -716,6 +931,7 @@ async function usedFilenames() {
 }
 
 function paintResult(item) {
+  if (viewerItemId === item.id) paintViewerResult(item);
   const node = gridEl.querySelector(`[data-result='${item.id}']`);
   if (!node) return;
   node.textContent = item.result || "";

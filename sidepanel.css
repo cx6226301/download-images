@@ -163,3 +163,7 @@ button:disabled {
 .result.ok { color: #047857; }
 
 .result.bad { color: #b91c1c; }
+
+.one {
+  width: 100%;
+}
